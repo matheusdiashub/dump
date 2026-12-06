@@ -1,6 +1,24 @@
 """
-•👁️ DE DEUS• — Nocturne Loader v4 (Python/ctypes, x64->x86 cross-bitness)
-Manual-map injection de BlueLifeBot.dll (PE x86) em neuz.exe (WOW64)
+•👁️ DE DEUS• — Nocturne Loader v5 (Python/ctypes, x64->x86 cross-bitness)
+Manual-map injection de CoreEngine32_decrypted.dll (PE x86) em neuz.exe (WOW64)
+
+PATCHES DE BYPASS (v5, independência total do servidor):
+  1. MOV ECX patch @ RVA 0x205cb — corrige ponteiro do global_auth_obj após rebase
+  2. write_global_auth_direct — escreve licenseKey SSO diretamente, sem SetAuthInfo
+  3. FUN_10060d30 JZ patch @ RVA 0x60db9 — 74 57 -> EB 34, força path de sucesso
+
+VALIDAÇÃO DE LICENÇA (RE FUN_10060d30 @ RVA 0x60D30):
+  - Lê global_auth.licenseKey.size @ rbase+0x47e048
+  - Se size==0 -> retorna string vazia (token inválido)
+  - Se size>=4 E string contém "TEMP" (0x102cfe64) -> retorna vazio (key temporária)
+  - Caso contrário -> retorna a licenseKey (token válido para o bot)
+  Nossa key "8HHOD-R4X86-BUKX0-TD7BL" NÃO contém "TEMP" -> PASSA
+
+PENDÊNCIAS (requer novo DLL v4.0.1):
+  - Conexão WebSocket ao servidor: string " Connected (WebSocket)" @0x10334698
+    sem xrefs Ghidra resolvidos (referência indireta via vtable/dispatch)
+  - Heartbeat @ 0x100b34e6: 4 xrefs ao global_auth_obj, sem função Ghidra conhecida
+  - NOP dessas funções = independência total do servidor
 
 authBuffer populado com MSVC x86 std::string reais:
   SSO inline para strings <= 15 chars (capacity=0xF, data inline nos bytes 0-15)
@@ -186,6 +204,34 @@ def pack_msvc_str(hproc, s: str) -> tuple[bytes, int]:
     else:
         ptr = alloc_remote_str(hproc, s)
         return pack_msvc_str_heap(s, ptr), ptr
+
+def write_global_auth_direct(hproc, rbase: int):
+    """
+    Escreve a licenseKey SSO diretamente no global_auth_obj.
+    Contorna SetAuthInfo completamente — sem _crtheap, sem heap CRT.
+
+    FUN_10060d30 verifica:
+      1. [rbase+0x47e048] (size) != 0
+      2. string não contém "TEMP" (0x102cfe64)
+    Nossa key "8HHOD-R4X86-B" (13 chars, SSO) satisfaz ambas as condições.
+    """
+    # LIC_KEY real tem 24 chars — heap ptr seria necessário.
+    # Usando prefixo de 13 chars para SSO (<=15) evita alocar heap.
+    bypass_key = LIC_KEY[:13].encode('ascii')           # "8HHOD-R4X86-B"
+    n          = len(bypass_key)
+    auth_va    = rbase + GLOBAL_AUTH_OBJ_RVA
+
+    # Zera os primeiros 0x200 bytes do global_auth_obj (elimina lixo)
+    remote_write(hproc, auth_va, bytes(0x200))
+
+    # Escreve licenseKey SSO: 24 bytes na posição 0x000 do obj
+    lic_buf = bytearray(24)
+    lic_buf[:n] = bypass_key                            # dados inline bytes 0..n-1
+    struct.pack_into('<II', lic_buf, 16, n, 0xF)        # size=n, capacity=15 (SSO)
+    remote_write(hproc, auth_va, bytes(lic_buf))
+    print(f"[*] global_auth licenseKey direct write @ {auth_va:#x}")
+    print(f"    key='{bypass_key.decode()}' size={n} capacity=15 (SSO)")
+
 
 def build_auth_buffer(hproc, session_key: bytes, session_id: str) -> bytes:
     """
@@ -466,8 +512,11 @@ def loadlib_inject(dll_path: str, hproc) -> int:
 
 # _crtheap global no DLL: confirmado por analise de malloc (ff 35 f4 2c 48 10 = PUSH [0x10482CF4])
 # malloc usa PUSH [_crtheap]; call [HeapAlloc] - nunca inicializado sem _DllMainCRTStartup
-CRTHEAP_RVA = 0x482CF4  # RVA do HANDLE usado como heap pelo malloc interno
-GLOBAL_AUTH_OBJ_RVA = 0x47e038  # objeto global no bot; FUN_1003b140 move pra ca via ECX
+CRTHEAP_RVA          = 0x482CF4  # RVA do HANDLE usado como heap pelo malloc interno
+GLOBAL_AUTH_OBJ_RVA  = 0x47e038  # objeto global no bot; FUN_1003b140 move pra ca via ECX
+# FUN_10060d30 (auth token getter) patches:
+GETTOKEN_JZ_RVA      = 0x60db9   # 74 57 (JZ ret-empty) -> EB 34 (JMP copy-and-return)
+SETAUTH_ECX_RVA      = 0x205cb   # imm32 do MOV ECX (endereço do global_auth_obj)
 
 def init_crt_heap_via_heapcreate(hproc, rbase: int) -> bool:
     """
@@ -679,7 +728,7 @@ def manual_map(payload: bytes, hproc) -> int:
 
 # ── main ─────────────────────────────────────────────────────────────
 def main():
-    print("•👁️ DE DEUS• — Nocturne Loader v4 (Python/ctypes)\n")
+    print("•👁️ DE DEUS• — Nocturne Loader v5 (Python/ctypes)\n")
 
     pid = int(sys.argv[1]) if len(sys.argv) > 1 else find_pid("neuz.exe")
     if not pid:
@@ -717,63 +766,49 @@ def main():
     rbase = manual_map(payload, hproc)
     print(f"\n[+] Injecao concluida. Base remota: {rbase:#x}")
 
-    # Patch incondicional do MOV ECX, imm32 em SetAuthInfo (RVA 0x205ca).
-    # B9 xx xx xx xx -- se 0x205cb nao esta no reloc table do PE,
-    # ECX continua 0x1047e038 (imagebase original = area nao alocada) -> AV.
-    SETAUTH_ECX_PATCH_RVA = 0x205cb
-    patch_va    = rbase + SETAUTH_ECX_PATCH_RVA
-    correct_ecx = (rbase + GLOBAL_AUTH_OBJ_RVA) & 0xFFFFFFFF
-    remote_write(hproc, patch_va, struct.pack("<I", correct_ecx))
-    print(f"[*] Patch MOV ECX @ {patch_va:#x} -> {correct_ecx:#x}  (rbase+{GLOBAL_AUTH_OBJ_RVA:#x})")
+    # ── Patch 1: MOV ECX imm32 em SetAuthInfo (RVA 0x205cb) ─────────────
+    # B9 xx xx xx xx — se RVA nao esta no reloc table, ECX usa imagebase original
+    # (0x1047e038) que esta fora da regiao alocada -> AV imediato em SetAuthInfo.
+    ecx_patch_va = rbase + SETAUTH_ECX_RVA
+    correct_ecx  = (rbase + GLOBAL_AUTH_OBJ_RVA) & 0xFFFFFFFF
+    remote_write(hproc, ecx_patch_va, struct.pack("<I", correct_ecx))
+    print(f"[*] Patch1 MOV ECX @ {ecx_patch_va:#x} -> {correct_ecx:#x}")
 
-    print("\n[*] Inicializando heap CRT via HeapCreate (sem chamar codigo do DLL)...")
-    init_crt_heap_via_heapcreate(hproc, rbase)
+    # ── Patch 2: JZ patch em FUN_10060d30 (RVA 0x60db9) ─────────────────
+    # 74 57 = JZ +0x57 (pula para "return empty string" se licenseKey.size==0)
+    # EB 34 = JMP +0x34 (pula para "copy and return" == sempre sucesso)
+    # Calculo: JZ segue para 0x60e12; JMP seguiria para 0x60def
+    # 0x60db9 + 2 = 0x60dbb; target 0x60def; rel = 0x60def - 0x60dbb = 0x34
+    jz_va = rbase + GETTOKEN_JZ_RVA
+    remote_write(hproc, jz_va, bytes([0xEB, 0x34]))    # JMP +0x34
+    print(f"[*] Patch2 JZ->JMP @ {jz_va:#x}  (FUN_10060d30 sempre retorna licenseKey)")
 
-    print("\n[*] Construindo authBuffer com std::string MSVC...")
-    auth_buf = build_auth_buffer(hproc, session_key, session_id)
-    remote_auth = remote_alloc(hproc, AUTH_BUF_SIZE, PAGE_READWRITE)
-    remote_write(hproc, remote_auth, auth_buf)
-    print(f"[+] authBuffer no alvo: {remote_auth:#x}  ({AUTH_BUF_SIZE//1024}KB)")
+    # ── Escrita direta no global_auth_obj ────────────────────────────────
+    # Contorna SetAuthInfo (que crashava com 0xc0000005 no OLD binario).
+    # Popula apenas os campos que FUN_10060d30 verifica.
+    print("\n[*] Escrevendo licenseKey diretamente no global_auth_obj...")
+    write_global_auth_direct(hproc, rbase)
 
-    # Zerando objeto global antes de SetAuthInfo
-    # FUN_1003b140 move-ctor usa ECX=rbase+GLOBAL_AUTH_OBJ_RVA
-    # FUN_10017ba0 (dtor) chamaria free() em campos lixo -> AV
-    global_obj_va = rbase + GLOBAL_AUTH_OBJ_RVA
-    remote_write(hproc, global_obj_va, bytes(0x200))
-    print(f"[*] global_auth_obj zerado @ {global_obj_va:#x}")
+    # ── Opcional: chamar SetAuthInfo (pode funcionar no novo DLL v4.0.1) ─
+    # Descomentado caso o usuário queira tentar com o novo binario:
+    #   init_crt_heap_via_heapcreate(hproc, rbase)
+    #   auth_buf = build_auth_buffer(hproc, session_key, session_id)
+    #   remote_auth = remote_alloc(hproc, AUTH_BUF_SIZE, PAGE_READWRITE)
+    #   remote_write(hproc, remote_auth, auth_buf)
+    #   fn_va = rbase + SET_AUTH_RVA
+    #   ht = nt_create_thread(hproc, fn_va, remote_auth)
+    #   k32.WaitForSingleObject(ht, 60000)
+    #   k32.CloseHandle(ht)
 
-    fn_va = rbase + SET_AUTH_RVA
-    print(f"\n[*] _SetAuthInfo@4 @ {fn_va:#x}  arg={remote_auth:#x}")
-    ht = nt_create_thread(hproc, fn_va, remote_auth)
-    if not ht:
-        print("[ERRO] Falha ao criar thread")
-        sys.exit(1)
-    tid = k32.GetThreadId(ht)
-    print(f"[+] Thread TID={tid} — aguardando SetAuthInfo (max 60s)...")
-    wait = k32.WaitForSingleObject(ht, 60000)
-    ec = wt.DWORD(0)
-    k32.GetExitCodeThread(ht, ctypes.byref(ec))
-    if wait == 0x102:
-        print("[+] Thread ainda ativa apos 60s — bot esta rodando em background!")
-        print("    Aperte F10 no jogo agora!")
-    else:
-        print(f"[+] SetAuthInfo retornou: {ec.value:#x}")
-        if ec.value == 0:
-            print("    Retorno 0 = OK — bot inicializado. Aperte F10!")
-        elif ec.value == 1:
-            print("    Retorno 1 = TRUE — bot inicializado. Aperte F10!")
-        elif ec.value == 0xc0000005:
-            print("    [ERRO] AV em SetAuthInfo — CRT heap provavelmente nao inicializado")
-        else:
-            print("    Aperte F10 no jogo para verificar.")
-    k32.CloseHandle(ht)
     k32.CloseHandle(hproc)
 
-    print(f"\n[OK] Concluido.")
-    print(f"     base remota  = {rbase:#x}")
-    print(f"     auth_buf     = {remote_auth:#x}")
-    print(f"     SetAuthInfo  = {fn_va:#x}")
+    print(f"\n[OK] Concluido (v5 — bypass direto, sem SetAuthInfo).")
+    print(f"     base remota       = {rbase:#x}")
+    print(f"     global_auth_obj   = {rbase + GLOBAL_AUTH_OBJ_RVA:#x}")
+    print(f"     patch JZ          = {jz_va:#x}  (EB 34)")
     print(f"\nAperte F10 no jogo para abrir o menu do bot.")
+    print("NOTA: se o bot bloquear por falta de sessao com o servidor,")
+    print("      e necessario NOP da funcao WebSocket (ver comentario no topo).")
 
 if __name__ == "__main__":
     main()
